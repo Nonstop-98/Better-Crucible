@@ -213,8 +213,82 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
         }
     }
 
+    // ---- layers: Move up / Move down ----
+
+    private javax.swing.JButton moveUp;
+    private javax.swing.JButton moveDown;
+
+    /**
+     * Two buttons (an arrow up and an arrow down) in the row above the list, after the "-": they move the selected layer up or down the list (the base
+     * layer stays the first). When the row is not what is expected they go under Ignore layers instead.
+     */
+    private void addMoveButtons() {
+        moveUp = LayerRow.arrow(true, "Move the selected layer up the list (what is on it goes with it; Undo takes it back)");
+        moveUp.addActionListener(ev -> moveSelectedLayer(-1));
+        moveDown = LayerRow.arrow(false, "Move the selected layer down the list (what is on it goes with it; Undo takes it back)");
+        moveDown.addActionListener(ev -> moveSelectedLayer(1));
+        if (!LayerRow.install(_layers, moveUp, moveDown)) {
+            javax.swing.JPanel row = new javax.swing.JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0));
+            row.setOpaque(false);
+            row.add(moveUp);
+            row.add(moveDown);
+            _layers.add(row, com.samskivert.swing.GroupLayout.FIXED, 2);
+        }
+        _layers.revalidate();
+        javax.swing.JTable table = LayerTable.find(_layers);
+        if (table != null) {
+            table.getSelectionModel().addListSelectionListener(ev -> updateMoveButtons());
+            table.getModel().addTableModelListener(ev -> updateMoveButtons());
+        }
+        updateMoveButtons();
+    }
+
+    /** The buttons work for a layer that is not the base one and has room to go that way. */
+    private void updateMoveButtons() {
+        if (moveUp == null || _layers == null) return;
+        int sel = _layers.getSelectedLayer();
+        int n = _scene == null ? 0 : _scene.getLayers().size();
+        boolean up = sel >= 2 && sel < n;
+        boolean down = sel >= 1 && sel < n - 1;
+        if (moveUp.isEnabled() != up) moveUp.setEnabled(up);
+        if (moveDown.isEnabled() != down) moveDown.setEnabled(down);
+    }
+
+    /** The selected layer one place up (-1) or down (+1): one step of Undo, which nothing before it in the list is lost for. */
+    private void moveSelectedLayer(int delta) {
+        if (_layers == null || _scene == null) return;
+        int from = _layers.getSelectedLayer();
+        moveLayer(from, from + delta);
+    }
+
+    /** A layer put in another place (one or more away): one step of Undo however far it goes. */
+    private void moveLayer(int from, int to) {
+        if (_layers == null || _scene == null) return;
+        if (!LayerMover.canSwap(_scene, from, to)) return;
+        pendingLayer = -1; // a layer chosen before a stroke (see keepLayer) is a number that is not the same layer any more
+        if (layerBack != null) layerBack.stop();
+        com.threerings.tudey.data.TudeySceneModel scene = _scene;
+        LayerMover.path(scene, this::swapLayers, from, to, to);
+        _undoSupport.postEdit(new LayerMover.Edit(scene, from, to, this::swapLayers));
+        updateLayerLabel();
+        updateMoveButtons();
+    }
+
+    private void swapLayers(com.threerings.tudey.data.TudeySceneModel scene, int a, int b, int select) {
+        boolean shown = scene == _scene; // an Undo of a tab that is not the one shown changes the scene only
+        LayerMover.swap(scene, shown ? _layers : null, a, b, shown ? select : -1);
+        if (shown) {
+            updateLayerLabel();
+            updateMoveButtons();
+        }
+    }
+
     /** The Ignore layers box under the Layers title, and the selected layer beside the mouse position above the view. */
     private void addLayerControls() {
+        { // the order of the layers' columns: kept
+            javax.swing.JTable list = LayerTable.find(_layers);
+            if (list != null) ColumnOrder.keep(list, "layerColumns");
+        }
         if (_layers != null && ignoreBox == null) {
             ignoreBox = new javax.swing.JCheckBox("Ignore layers", ignoreLayers());
             ignoreBox.setToolTipText("Click and select things in any layer that is shown, not only the selected one (what is placed still goes into the selected layer)");
@@ -222,6 +296,7 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
             _layers.add(ignoreBox, com.samskivert.swing.GroupLayout.FIXED, 1);
             _layers.revalidate();
         }
+        if (_layers != null && moveUp == null) addMoveButtons();
         if (_mouseLoc != null && layerLabel == null && _mouseLoc.getParent() != null) {
             layerLabel = new javax.swing.JLabel();
             layerLabel.setToolTipText("The layer that is selected: what is placed goes into it (tiles, ground and walls are always on the base layer)");
@@ -231,8 +306,33 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
             bar.add(layerLabel, com.samskivert.swing.GroupLayout.FIXED, at);
             bar.revalidate();
         }
+        { // a layer that is hidden shows dimmed in the list
+            javax.swing.JTable list = LayerTable.find(_layers);
+            if (list != null) HiddenDim.install(list);
+        }
         updateLayerLabel();
+        { // the sign over the column that shows or hides a layer; a click on it shows or hides them all
+            javax.swing.JTable list = LayerTable.find(_layers);
+            if (list != null) LayerEye.eye(list, () -> {
+                if (_layers == null || _scene == null) return;
+                _layers.handleCollection(LayerEye.toggleAll(_layers.getVisibleLayers(), _scene.getLayers().size()));
+            });
+        }
         showLayers(_activeTool); // with room: a place of the divider remembered from a hidden section would leave it with no height
+        { // a layer dragged to its place
+            javax.swing.JTable list = LayerTable.find(_layers);
+            if (list != null) LayerDrag.install(list, new LayerDrag.Host() {
+                @Override
+                public int layerCount() {
+                    return _scene == null ? 0 : _scene.getLayers().size();
+                }
+
+                @Override
+                public void move(int from, int to) {
+                    moveLayer(from, to);
+                }
+            });
+        }
     }
 
     /** The name of the selected layer, as the Layers list shows it. */
@@ -313,9 +413,71 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
     @Override
     public void handleEntrys(com.threerings.tudey.data.TudeySceneModel.Entry... entries) {
         if (pendingLayer >= 0 && entries.length > 0 && !anyTile(entries)) putLayerBack(); // no tile: it goes on the layer chosen, also right after a stroke
+        Map<Integer, List<Object>> own = onOtherLayers(entries, true);
+        if (!own.isEmpty()) { // things a move took from another layer (Ignore layers): put back on their own
+            List<com.threerings.tudey.data.TudeySceneModel.Entry> rest = new ArrayList<>();
+            for (com.threerings.tudey.data.TudeySceneModel.Entry e : entries) if (!inAny(own, e)) rest.add(e);
+            boolean group = own.size() + (rest.isEmpty() ? 0 : 1) > 1;
+            if (group) _undoSupport.beginUpdate();
+            try {
+                for (Map.Entry<Integer, List<Object>> en : own.entrySet()) {
+                    com.threerings.tudey.data.TudeySceneModel.Entry[] add = en.getValue().toArray(new com.threerings.tudey.data.TudeySceneModel.Entry[0]);
+                    _undoSupport.postEdit(new com.threerings.tudey.tools.EntryEdit(_scene, _editId, en.getKey(), add, NO_ENTRIES, NO_KEYS));
+                }
+                if (!rest.isEmpty()) handleEntrys(rest.toArray(NO_ENTRIES));
+            } finally {
+                if (group) _undoSupport.endUpdate();
+            }
+            return;
+        }
         int was = keepLayer();
         super.handleEntrys(entries);
         restoreLayer(was);
+    }
+
+    // ---- Ignore layers: a thing taken from another layer stays on its own layer ----
+    //
+    // The editor gives each edit the selected layer: what a move takes away is put down on it, and what a removal took comes back on it with Undo.
+    // Without Ignore layers only the selected layer's things can be taken, so that is their own; with it, a thing of another layer that was moved, or
+    // deleted and brought back with Undo, was left on the selected layer for good. Those things get edits of their own layer instead.
+
+    private static final com.threerings.tudey.data.TudeySceneModel.Entry[] NO_ENTRIES = {};
+    private static final Object[] NO_KEYS = {};
+
+    /** The layers of the things a move took away (by key), until they are put down. */
+    private final Map<Object, Integer> takenLayers = new HashMap<>();
+
+    @Override
+    public void removeAndMove(com.threerings.tudey.data.TudeySceneModel.Entry... entries) {
+        takenLayers.clear();
+        if (_scene != null) for (com.threerings.tudey.data.TudeySceneModel.Entry e : entries) {
+            if (e != null && !(e instanceof com.threerings.tudey.data.TudeySceneModel.TileEntry)) takenLayers.put(e.getKey(), _scene.getLayer(e.getKey()));
+        }
+        super.removeAndMove(entries);
+    }
+
+    /**
+     * The things (entries, or keys) that belong on a layer other than the selected one, by layer: for a removal the layer they are on, for things put
+     * down ({@code taken}) the layer a move took them from. Tiles are always on the base layer, as the editor has them.
+     */
+    private Map<Integer, List<Object>> onOtherLayers(Object[] things, boolean taken) {
+        Map<Integer, List<Object>> out = new java.util.TreeMap<>();
+        if (_scene == null || _layers == null || things.length == 0 || taken && takenLayers.isEmpty()) return out;
+        int selected = _layers.getSelectedLayer(), count = _scene.getLayers().size();
+        for (Object o : things) {
+            if (o == null || o instanceof com.threerings.tudey.data.TudeySceneModel.TileEntry || o instanceof com.threerings.tudey.util.Coord) continue;
+            Object key = o instanceof com.threerings.tudey.data.TudeySceneModel.Entry ? ((com.threerings.tudey.data.TudeySceneModel.Entry) o).getKey() : o;
+            if (!(key instanceof Integer)) continue; // only these have a layer (the scene puts the others on the base layer)
+            Integer layer = taken ? takenLayers.remove(key) : (_scene.getEntry(key) == null ? null : Integer.valueOf(_scene.getLayer(key)));
+            if (layer == null || layer == selected || layer < 0 || layer >= count) continue;
+            out.computeIfAbsent(layer, l -> new ArrayList<>()).add(o);
+        }
+        return out;
+    }
+
+    private static boolean inAny(Map<Integer, List<Object>> groups, Object o) {
+        for (List<Object> l : groups.values()) for (Object x : l) if (x == o) return true;
+        return false;
     }
 
     @Override
@@ -329,6 +491,22 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
     @Override
     public void removeEntries(Object... keys) {
         if (pendingLayer >= 0 && keys.length > 0 && !anyTile(keys)) putLayerBack();
+        Map<Integer, List<Object>> own = onOtherLayers(keys, false);
+        if (!own.isEmpty()) { // things of another layer (Ignore layers): an Undo brings them back on it
+            List<Object> rest = new ArrayList<>();
+            for (Object k : keys) if (!inAny(own, k)) rest.add(k);
+            boolean group = own.size() + (rest.isEmpty() ? 0 : 1) > 1;
+            if (group) _undoSupport.beginUpdate();
+            try {
+                for (Map.Entry<Integer, List<Object>> en : own.entrySet()) {
+                    _undoSupport.postEdit(new com.threerings.tudey.tools.EntryEdit(_scene, _editId, en.getKey(), NO_ENTRIES, NO_ENTRIES, en.getValue().toArray()));
+                }
+                if (!rest.isEmpty()) removeEntries(rest.toArray());
+            } finally {
+                if (group) _undoSupport.endUpdate();
+            }
+            return;
+        }
         int was = keepLayer();
         super.removeEntries(keys);
         restoreLayer(was);
@@ -1209,10 +1387,24 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
         return sb.append(") ").toString();
     }
 
+    /**
+     * The Preferences window, made again (in the same place) in the look now in use. The game makes it once and shows the same one each time; after a
+     * change from one kind of look to the other its sizes were still the first look's. Closed and asked for again, it is made as at a start.
+     */
+    void renewPreferences() {
+        javax.swing.JDialog old = _pdialog;
+        if (old == null || !old.isShowing()) return;
+        java.awt.Point at = old.getLocation();
+        old.dispose();
+        _pdialog = null; // the game makes a new one when it is asked for
+        actionPerformed(new java.awt.event.ActionEvent(this, java.awt.event.ActionEvent.ACTION_PERFORMED, "preferences"));
+        if (_pdialog != null) _pdialog.setLocation(at);
+    }
+
     // ---- the menus: the Controls menu, and the shortcuts of the profile ----
 
     private JMenu controlsMenu;
-    private javax.swing.JCheckBoxMenuItem pathItem, layersItem;
+    private javax.swing.JCheckBoxMenuItem pathItem, layersItem, wordsItem;
     private ControlsDialog dialog;
     private final Map<String, KeyStroke> originals = new HashMap<>();
     private final Map<String, JMenuItem> items = new LinkedHashMap<>();
@@ -1308,6 +1500,11 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
             layersItem.setToolTipText("Show the Layers section whatever the tool (else only for the tools that pick things or put them in a layer)");
             layersItem.addActionListener(ev -> setAlwaysLayers(layersItem.isSelected()));
         }
+        if (wordsItem == null) {
+            wordsItem = new javax.swing.JCheckBoxMenuItem("Hide Config Words", ConfigWords.hidden());
+            wordsItem.setToolTipText("Leave out the class name before the type, \"ActionConfig / Compound\" becomes \"Compound\" (editors opened from now on)");
+            wordsItem.addActionListener(ev -> ConfigWords.setHidden(wordsItem.isSelected()));
+        }
         if (pathItem.getParent() == null) {
             for (int i = 0; i < bar.getMenuCount(); i++) {
                 JMenu m = bar.getMenu(i);
@@ -1315,6 +1512,7 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
                     m.addSeparator();
                     m.add(layersItem);
                     m.add(pathItem);
+                    m.add(wordsItem);
                     break;
                 }
             }
@@ -1335,7 +1533,7 @@ public abstract class ControlledEditor extends com.threerings.projectx.tools.Sce
         for (Component c : menu.getMenuComponents()) {
             if (c instanceof JMenu) {
                 scan((JMenu) c, path + "/" + ((JMenu) c).getText());
-            } else if (c == pathItem) {
+            } else if (c == pathItem || c == wordsItem) {
                 continue; // ours, not a command of the editor
             } else if (c instanceof JMenuItem && ((JMenuItem) c).getText() != null && !((JMenuItem) c).getText().isEmpty()) {
                 String p = path + "/" + ((JMenuItem) c).getText();
